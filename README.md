@@ -2,15 +2,39 @@
 
 Локальный MCP-сервер для MachineMaker 19 и SprutCAM под Windows x64. Работает через stdio. Исследование форматов и кинематики находится в [отдельном репозитории](https://github.com/Dizory/MachineMaker19-Research).
 
-## Интеграционная ветка mm-tools-v1
+## Встроенная справка MM-07
 
-В эту ветку вошли диагностика из [PR №1](https://github.com/Dizory/MachineMakerMcp/pull/1) и новый инструмент `inspect_assembly`. Изменения пока не опубликованы в stable. Для проверки соберите решение в Release и запускайте через `dotnet src/MachineMakerMcp/bin/Release/net10.0/MachineMakerMcp.dll`.
+В ветке `integration/mm-tools-v1` доступны два инструмента только для чтения. Они работают через stdio без установленного MachineMaker, сети и рабочей копии Research. Для проверки запустите сервер из исходного кода по инструкции ниже. В подписанном выпуске 0.1.0 справки пока нет.
 
-Передайте полный путь к локальному файлу `*.mm.json` в аргументе `path`. Файл готовит `audit_assembly.py --exchange` в [ветке Research](https://github.com/Dizory/MachineMaker19-Research/tree/integration/mm-tools-v1/contracts). В этом каталоге есть JSON Schema, пример сборки, правила обмена и команда сквозной проверки. Для установки 20 в отдельном процессе можно задать `MM19_HOME` с путём к её MachineMaker.
+1. Вызовите `mm_knowledge_list()`. В ответе найдите точное совпадение кода в `codes` с учётом регистра. Темы с пустым массивом `codes` можно найти по ID или заголовку.
+2. Передайте ID в `mm_knowledge`, например `{"id":"swiss.manual_b"}`. Ответ содержит полный объект `topic`. При ошибке неизвестного ID можно сразу повторить запрос с ID из списка.
+3. При сравнении серверов проверьте `sourceCommit` обоих ответов и `revision` темы. Все шесть тем имеют редакцию 1 и общий [коммит набора](https://github.com/anzory/MachineMaker19-Research/tree/7ea663225446b800da4ea3680a231fada5dcf8ed/knowledge/topics).
+
+| ID | Содержание | Коды диагностики |
+|---|---|---|
+| `osd.no_primitives` | Поток OSD только с метаданными | `OSD_NO_PRIMITIVES` |
+| `step.assembly` | Импорт STEP и ошибки LogSTEP | `converter_error`, `missing_osd` |
+| `assembly.exchange` | Проверка сборки mm.assembly/1 | `MISSING_AT_EXPORT`, `FILE_NOT_FOUND`, `OSD_DIGEST_MISMATCH`, `MODEL_LINK` |
+| `geometry.collision_hulls` | Различия оболочек CH при совпадающих сетках OSD | — |
+| `swiss.manual_b` | Ручная B в Swiss Type A и положение держателей относительно X1 | — |
+| `cldata.axis_matching` | Сопоставление осей XML с MultiGoto и MultiArc | — |
+
+В сборку включены только перечисленные файлы. Изменения в Research сами по себе не меняют встроенную справку. [Авторство, разрешения и исходные файлы](src/MachineMakerMcp/knowledge/NOTICE.md) указаны также в `knowledge/NOTICE.md` собранного сервера. Тесты сверяют SHA-256 исходных байтов, наличие сведений об авторе и ответы сервера в новом сеансе.
+
+## Проверка сборок из исходного кода
+
+В `main` доступны диагностика из [PR №1](https://github.com/Dizory/MachineMakerMcp/pull/1) и инструмент `inspect_assembly`. В подписанном выпуске 0.1.0 этих изменений нет. Для проверки выполните из корня репозитория
+
+```powershell
+dotnet build MachineMakerMcp.slnx -c Release
+dotnet src/MachineMakerMcp/bin/Release/net10.0/MachineMakerMcp.dll
+```
+
+Передайте полный путь к локальному файлу `*.mm.json` в аргументе `path` инструмента `inspect_assembly`. Файл готовит `audit_assembly.py --exchange` из [репозитория Research](https://github.com/Dizory/MachineMaker19-Research/tree/main/contracts). В этом каталоге есть JSON Schema, пример сборки, правила обмена и команда сквозной проверки. Для установки 20 в отдельном процессе можно задать `MM19_HOME` с путём к её MachineMaker.
 
 Сервер проверяет структуру дерева и загрузку каждой уникальной модели, сохраняя все её вхождения. Сверяются SHA-256 именно тех байтов, которые передаются MachineCore. У корректного манифеста с проблемными деталями в отчёте будет `complete=false`. Смотрите массивы `models` и `diagnostics`. Состояние CH берётся из входного отчёта. Наличие OSD не доказывает правильность кинематики или точность CH.
 
-[Ход совместной проверки и следующие задачи](https://github.com/Dizory/MachineMaker19-Research/blob/integration/mm-tools-v1/INTEGRATION.md)
+[Ход совместной проверки и следующие задачи](https://github.com/Dizory/MachineMaker19-Research/blob/main/INTEGRATION.md)
 
 ## Возможности версии 0.1.0
 
