@@ -3,6 +3,56 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using MachineMakerMcp;
 
+if (args is ["--step-worker", var version, var digest])
+{
+    Environment.ExitCode = StepWorker.Run(version, digest);
+    return;
+}
+
+if (args is ["--swiss-worker"])
+{
+    try { await SwissWorker.Run(); }
+    catch (Exception ex) when (ex is not OutOfMemoryException)
+    {
+        Console.Error.WriteLine(ex switch
+        {
+            InvalidDataException { Message: SwissWorker.PrecisionError } or
+                ModelContextProtocol.McpException { Message: SwissWorker.PrecisionError } => SwissWorker.PrecisionError,
+            InvalidDataException { Message: SwissWorker.DimensionPrecisionError } or
+                ModelContextProtocol.McpException { Message: SwissWorker.DimensionPrecisionError } => SwissWorker.DimensionPrecisionError,
+            InvalidDataException e when e.Message is EditorBuild.Error or "CAM_PATH_REQUIRED" => e.Message,
+            System.Text.Json.JsonException or ModelContextProtocol.McpException => "SWISS_DRAFT_PROFILE",
+            InvalidDataException => "SWISS_READBACK_FAILED",
+            _ => "SWISS_WORKER_FAILED"
+        });
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
+if (args is ["--milling-worker"])
+{
+    try { await MillingWorker.Run(); }
+    catch (Exception ex) when (ex is not OutOfMemoryException)
+    {
+        string code = ex switch
+        {
+            ModelContextProtocol.McpException e when MillingCard.IsError(e.Message) => e.Message,
+            InvalidDataException e when MillingWorker.IsReferenceError(e.Message) => e.Message,
+            InvalidDataException e when e.Message is "MILLING_INPUT_REJECTED" or "OSD_DIGEST_MISMATCH"
+                or "LAYOUT_FORMAT" or EditorBuild.Error or MillingInventory.Error
+                or "CAM_PATH_REQUIRED" or "MILLING_RESOURCES_INVALID" or "POSE_MISMATCH"
+                or "OSD_CONTENT_MISMATCH" => e.Message,
+            ModelContextProtocol.McpException { Message: "LAYOUT_MANIFEST_MISMATCH" } => "LAYOUT_MANIFEST_MISMATCH",
+            System.Text.Json.JsonException or ModelContextProtocol.McpException => "MILLING_INPUT_REJECTED",
+            _ => "MILLING_WORKER_FAILED"
+        };
+        Console.Error.WriteLine(code);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
 var builder = Host.CreateApplicationBuilder(new HostApplicationBuilderSettings
 {
     Args = args, DisableDefaults = true, ContentRootPath = AppContext.BaseDirectory
@@ -20,4 +70,5 @@ if (args is ["--self-test"])
     Console.WriteLine(MachineTools.Version);
     return;
 }
-await host.RunAsync();
+try { await host.RunAsync(); }
+finally { await StepTools.EndSession(); }

@@ -1,0 +1,160 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using ModelContextProtocol;
+
+namespace MachineMakerMcp;
+
+internal static class SwissWorker
+{
+    // Transport the exact confirmed snapshots. The child never opens an input path from the job.
+    internal sealed record Job(string SourceSha256, string ManifestSha256, byte[] Manifest,
+        Dictionary<string, byte[]> Contents, JsonElement Setup, JsonElement AssemblyToX1, JsonElement Bindings,
+        bool Grouped = false);
+    private sealed record Plan(double Initial, double Design, double[] Center, double Thickness,
+        SwissTools.StepLocalPart[] Parts,
+        Dictionary<string, byte[]> Images);
+    private sealed record Receipt(string Directory, string Id, string Guid, SwissNative.ReadBack ReadBack,
+        MillingInventory Inventory);
+    private static readonly JsonSerializerOptions Strict = new()
+    {
+        AllowDuplicateProperties = false, RespectRequiredConstructorParameters = true,
+        RespectNullableAnnotations = true, UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow
+    };
+
+    internal const string PrecisionError = "SWISS_ANGLE_PRECISION";
+    internal const string DimensionPrecisionError = "SWISS_DIMENSION_PRECISION";
+
+    internal static bool SupportedAngles(double initial, double design) =>
+        ExactAngle(initial) && ExactAngle(design);
+
+    private static bool ExactAngle(double degrees)
+    {
+        // Check each field, even when two losses would cancel in the effective rotation.
+        // Both joints store Single. MachineCore emits zero below 0.001 and otherwise
+        // serializes the Single with invariant formatting, which can shorten the decimal.
+        float stored = (float)degrees;
+        if (degrees is not (>= 0 and <= 90) || stored != degrees || stored is > 0 and < 0.001f)
+            return false;
+        string xml = stored.ToString(CultureInfo.InvariantCulture);
+        return double.Parse(xml, CultureInfo.InvariantCulture) == degrees;
+    }
+
+    internal static bool SupportedDimensions(double[] centerInX1Mm, double thicknessMm) =>
+        centerInX1Mm.Length == 3 && centerInX1Mm.All(ExactDimension) &&
+        thicknessMm > 0 && ExactDimension(thicknessMm);
+
+    private static bool ExactDimension(double value)
+    {
+        // The vector and thickness are Double. Only the XML writer passes through Single.
+        // For example, 0.1 mm reloads exactly even though 0.1 degrees does not.
+        float xmlValue = (float)value;
+        if (!float.IsFinite(xmlValue) || Math.Abs(xmlValue) < 0.001f) return value == 0;
+        string xml = xmlValue.ToString(CultureInfo.InvariantCulture);
+        return double.Parse(xml, CultureInfo.InvariantCulture) == value;
+    }
+
+    private static string Digest(byte[] bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
+
+    private static Plan Prepare(Job job, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (job.Grouped ? !StepWorker.IsMillimeterTwin(job.SourceSha256) : job.SourceSha256 != StepWorker.Pair)
+            throw new McpException("SWISS_DRAFT_PROFILE");
+        int perAxis = job.Grouped ? 2 : 1;
+        if (Digest(job.Manifest) != job.ManifestSha256) throw new McpException("STEP_MANIFEST_MISMATCH");
+        var doc = AssemblyTools.CheckStepManifest(job.Manifest, confirmed: true);
+        if (doc.Diagnostics != 0 || doc.Images.Count != 2 * perAxis || job.Contents.Count != 2 * perAxis)
+            throw new McpException("SWISS_DRAFT_PROFILE");
+        foreach (var (name, hash) in doc.Images)
+            if (!job.Contents.TryGetValue(name, out var raw) || raw is not { Length: 536 or 3587 } || Digest(raw) != hash)
+                throw new McpException("OSD_DIGEST_MISMATCH");
+
+        var input = new StepSession.VerifiedImport(job.SourceSha256, job.Manifest, doc, job.Contents);
+        var parts = SwissTools.BuildStepLocalPlan(job.Setup, job.AssemblyToX1, job.Bindings,
+            StepSession.SwissParts(input, token)).Placements;
+        double initial = job.Setup.GetProperty("initialDeg").GetDouble();
+        double design = job.Setup.GetProperty("designDeg").GetDouble();
+        if (!SupportedAngles(initial, design)) throw new McpException(PrecisionError);
+        double thickness = job.Setup.GetProperty("thicknessMm").GetDouble();
+        double[] center = job.Setup.GetProperty("centerInX1Mm").EnumerateArray().Select(v => v.GetDouble()).ToArray();
+        if (!SupportedDimensions(center, thickness)) throw new McpException(DimensionPrecisionError);
+        if (parts.Length != 2 * perAxis || parts.Count(p => p.ParentId == "AxisX1") != perAxis ||
+            parts.Count(p => p.ParentId == "AxisB") != perAxis)
+            throw new McpException("SWISS_DRAFT_PROFILE");
+        // The Swiss template saves one ImageFile per built-in axis. Preserve occurrence
+        // order within the two sections of each output, regardless of binding order.
+        var images = new Dictionary<string, byte[]>(StringComparer.Ordinal);
+        foreach (var group in parts.GroupBy(p => p.ParentId))
+        {
+            var placed = group.Select(p => StepImage.Place(job.Contents[p.Model], p.LocalMatrixRowMajor)).ToArray();
+            images.Add(group.Key, job.Grouped ? SwissGroupedImage.Combine(placed[0], placed[1]) : placed[0]);
+        }
+        return new Plan(initial, design, center, thickness, parts, images);
+    }
+
+    internal static async Task<string> Create(Job job, CancellationToken cancellationToken)
+    {
+        var plan = Prepare(job, cancellationToken);
+        return await DraftProcess.Run(true, job, TimeSpan.FromSeconds(60), cancellationToken, async (text, workspace, token) =>
+        {
+            var result = JsonSerializer.Deserialize<Receipt>(text, Strict);
+            if (result == null || !Path.IsPathFullyQualified(result.Directory) ||
+                !string.Equals(Path.GetDirectoryName(Path.GetFullPath(result.Directory)), workspace,
+                    StringComparison.OrdinalIgnoreCase) || result.ReadBack.EditorVersion is not ("19.0.0.5" or "20.0.1.7"))
+                throw new McpException("SWISS_READBACK_FAILED");
+            var inventory = await SwissOutput.Verify(result.Directory, result.Id, result.Guid, result.ReadBack.EditorVersion,
+                plan.Initial, plan.Design, plan.Center, plan.Thickness, plan.Images, token);
+            if (inventory.Schema != result.Inventory.Schema || !inventory.Files.SequenceEqual(result.Inventory.Files))
+                throw new McpException("SWISS_READBACK_FAILED");
+            return JsonSerializer.Serialize(new
+            {
+                schema = job.Grouped ? "mm.swiss-grouped-draft/1" : "mm.swiss-draft/1",
+                template = "Type A (X2 - Y)", units = "mm",
+                job.SourceSha256, job.ManifestSha256, result.Directory, temporary = true, result.Id, result.Guid,
+                xmlPath = Path.Combine(result.Directory, result.Id + ".xml"), result.ReadBack.EditorVersion,
+                restoredBlockEnabled = new
+                {
+                    x1Turn = result.ReadBack.TurnBlockEnabled, bTools1 = result.ReadBack.AxialBlockEnabled
+                },
+                editorVersionStatus = "written", editorVerified = false, camVerified = false,
+                motionChecked = false, chChecked = false, inventory,
+                images = plan.Parts.Select(p =>
+                {
+                    string model = $"Images/{p.ParentId}.osd";
+                    return new
+                    {
+                        p.NodeId, p.Branch, p.ParentId, model, sourceOsdSha256 = p.Sha256,
+                        inventory.Files.Single(f => f.Path == model).Sha256, p.LocalMatrixRowMajor
+                    };
+                })
+            }, JsonSerializerOptions.Web);
+        });
+    }
+
+    internal static async Task Run()
+    {
+        using var input = Console.OpenStandardInput();
+        byte[] buffer = new byte[65537];
+        int length = await input.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false);
+        if (length == buffer.Length) throw new McpException("SWISS_DRAFT_PROFILE");
+        var job = JsonSerializer.Deserialize<Job>(buffer.AsSpan(0, length), Strict) ?? throw new JsonException();
+        var plan = Prepare(job, CancellationToken.None);
+        string id = "MM_" + Guid.NewGuid().ToString("N");
+        string guid = Guid.NewGuid().ToString("B");
+        string folder = Directory.CreateTempSubdirectory("Swiss-").FullName;
+        string images = Directory.CreateDirectory(Path.Combine(folder, "Images")).FullName;
+        foreach (var (name, data) in plan.Images)
+        {
+            using var file = new FileStream(Path.Combine(images, name + ".osd"), FileMode.CreateNew,
+                FileAccess.Write, FileShare.None);
+            file.Write(data);
+        }
+        var readBack = await SwissNative.Save(folder, id, guid, plan.Initial, plan.Design,
+            plan.Center, plan.Thickness, SwissTools.CalculateManualB(job.Setup));
+        var inventory = await SwissOutput.Verify(folder, id, guid, readBack.EditorVersion, plan.Initial, plan.Design,
+            plan.Center, plan.Thickness, plan.Images, CancellationToken.None);
+        Console.WriteLine(JsonSerializer.Serialize(new Receipt(folder, id, guid, readBack, inventory)));
+    }
+}
