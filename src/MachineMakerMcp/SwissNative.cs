@@ -28,7 +28,8 @@ internal static class SwissNative
 
     internal static async Task<ReadBack> Save(string folder, string id, string guid, double initial,
         double design, double[] centerInX1Mm, double thicknessMm, SwissTools.ManualB expected, bool includeChains,
-        bool includeSpindles, string[] nodeRoles, bool readY2)
+        bool includeSpindles, string[] nodeRoles, bool readY2, SwissLinearLimits? linearLimits,
+        string[]? chStems = null, SwissToolChange? toolChange = null)
     {
         if (!SwissWorker.SupportedAngles(initial, design))
             throw new InvalidDataException(SwissWorker.PrecisionError);
@@ -75,6 +76,7 @@ internal static class SwissNative
         schema.Parent = collection;
 
         var roleType = host.Core(Model + "Mechanisms.SwissTypeMachine+STM_NodeType");
+        linearLimits?.Apply(LinearNodes((object)machine, roleType));
         dynamic bRole = Enum.Parse(roleType, "B");
         dynamic x1Role = Enum.Parse(roleType, "X1");
         dynamic axis = machine.GetNodeByNodeType(bRole);
@@ -128,8 +130,25 @@ internal static class SwissNative
         }
 
         Call(swissData, "SaveSwiss2FBMachine", (object)schema, presenter);
+        // Declare the links before MachineCore computes SchemeContentHash. The child sees
+        // only controlled stand-ins. The parent generates hulls from the actual placed files.
+        foreach (string stem in chStems ?? [])
+        {
+            object current = schema;
+            foreach (string part in SwissHulls.NodePath(stem).Split('/', StringSplitOptions.RemoveEmptyEntries))
+                current = Child(ext, current, part, "GetChildByType") ?? Child(ext, current, part, "GetChildById")
+                    ?? throw new InvalidDataException("SWISS_CH_BINDING");
+            dynamic image = Child(ext, current, "ImageFile", "GetChildByType")
+                ?? throw new InvalidDataException("SWISS_CH_BINDING");
+            if ((string)image.DefaultValue != $@"Images\{stem}.osd")
+                throw new InvalidDataException("SWISS_CH_BINDING");
+            dynamic attribute = Enum.Parse(host.Core(Model + "MachineScheme.SCTypeAttribute"), "CHFileName");
+            image.SetAttributeValue(attribute, $@"Images\{stem}.ch");
+        }
         Call(host.Core(Scheme + "MachineSchemeData.MachineMakerData"), "SetMachineMakerData",
             (object)collection, editorVersion, false);
+        if (toolChange != null)
+            Call(ext, "SetValueToFoundChildId", (object)collection, "ToolChangeMachineState", toolChange.State);
         string xml = Path.Combine(folder, id + ".xml");
         if (!(bool)Call(writer, "SaveToPath", (object)save.GetResultSCCollection(), xml))
             throw new InvalidDataException("SWISS_SAVE_FAILED");
@@ -158,6 +177,7 @@ internal static class SwissNative
 
         dynamic restored = task.Result[0];
         CheckTree((object)machine, (object)restored);
+        linearLimits?.Verify(LinearNodes((object)restored, roleType));
         if (includeSpindles &&
             (!ReferenceEquals((object)restored.MainSpindle.GetParent(), (object)restored.C1) ||
              !ReferenceEquals((object)restored.SubSpindle.GetParent(), (object)restored.C2) ||
@@ -217,6 +237,9 @@ internal static class SwissNative
         return new ReadBack(editorVersion, restored.X1TurnBlockNode.Enabled, restored.BTools1BlockNode.Enabled,
             report, chains, x1ToBase, homeCore);
     }
+
+    internal static Func<string, object?> LinearNodes(object mechanism, Type roleType) =>
+        role => ((dynamic)mechanism).GetNodeByNodeType((dynamic)Enum.Parse(roleType, role));
 
     private static void SetPosition(object location, Type vector, double x, double y, double z)
     {

@@ -96,6 +96,21 @@ public static partial class OsdTools
     internal sealed record ContactSetup(double InitialDeg, double DesignDeg, double[] CenterInX1Mm, double ThicknessMm,
         SwissTools.HolderPositions? Holders = null, XmlAxisParameter[]? XmlAxisParameters = null);
 
+    internal static XElement ReadSwissMachine(byte[] xml, string error)
+    {
+        using var buffer = new MemoryStream(xml, writable: false);
+        using var reader = XmlReader.Create(buffer, new XmlReaderSettings
+        {
+            DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = LinksXmlLimit
+        });
+        var root = XElement.Load(reader);
+        if (root.Name != "SCCollection" ||
+            root.Elements("SCType").Where(n => (string?)n.Attribute("Type") == "SwissLathe2ChannelTemplate")
+                .Take(2).ToArray() is not [var machine] || (string?)machine.Attribute("Enabled") != "True")
+            throw new McpException(error);
+        return machine;
+    }
+
     // ParseLinks already checked the depth and the number of images before this bounded XML read.
     private static ContactSetup ContactSettings(byte[] xml, bool readAudit = false)
     {
@@ -108,38 +123,11 @@ public static partial class OsdTools
             double.TryParse(Value(parent, name), NumberStyles.Float, CultureInfo.InvariantCulture, out double value)
                 && double.IsFinite(value) ? value : throw new McpException(error);
 
-        using var buffer = new MemoryStream(xml, writable: false);
-        using var reader = XmlReader.Create(buffer, new XmlReaderSettings
-        {
-            DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null, MaxCharactersInDocument = LinksXmlLimit
-        });
-        var root = XElement.Load(reader);
-        if (root.Name != "SCCollection" ||
-            root.Elements("SCType").Where(n => (string?)n.Attribute("Type") == "SwissLathe2ChannelTemplate")
-                .Take(2).ToArray() is not [var machine] || (string?)machine.Attribute("Enabled") != "True")
-            throw new McpException(error);
+        var machine = ReadSwissMachine(xml, error);
         var schema = One(machine, "Schema");
         var x1 = One(One(schema, "AxisY1"), "AxisX1");
         var b = One(x1, "AxisB");
-        // HeadFrame assumes the inherited SwissTemplate joint. A reversed Scale, for
-        // example, would swing the head the other way in both preview and CH checks.
-        XElement? Override(string name) => b.Elements()
-            .Where(n => n.Name.LocalName == name || (string?)n.Attribute("ID") == name)
-            .Take(2).ToArray() switch
-            {
-                [] => null,
-                [var node] => node,
-                _ => throw new McpException(error)
-            };
-        if (Override("Matrix") != null || Override("Direction") != null ||
-            Override("Point") != null || Override("DesignTimeAxisValue") != null ||
-            Override("AxisType") is { } kind && (string?)kind.Attribute("DefaultValue") != "Rotary" ||
-            Override("ParameterName") is { } parameter && (string?)parameter.Attribute("DefaultValue") != "AxisBPos" ||
-            Override("Scale") is { } scale && (!double.TryParse((string?)scale.Attribute("DefaultValue"),
-                NumberStyles.Float, CultureInfo.InvariantCulture, out var factor) || factor != 1))
-            throw new McpException(error);
-        if ((string?)x1.Attribute("ID") is not (null or "AxisX1") ||
-            (string?)b.Attribute("ID") is not (null or "AxisB"))
+        if (!SwissAxisBDeclaration.Matches(x1, b))
             throw new McpException(error);
         _ = One(x1, "ImageFile");
         _ = One(b, "ImageFile");
@@ -149,6 +137,7 @@ public static partial class OsdTools
         var types = schema.Elements("SCType").Where(n => (string?)n.Attribute("ID") == "MechanismType").ToArray();
         if (types is not [var type] || (string?)type.Attribute("DefaultValue") != "SwissType2FBMachine" ||
             Value(axis, "Enabled") != "True" || Value(joint, "AxisControl") != "Manual" ||
+            !SwissAxisBDeclaration.UnambiguousAngles(joint) ||
             Number(joint, "Min") != 0 || Number(joint, "Max") != 90)
             throw new McpException(error);
         double initial = Number(joint, "InitialValue");

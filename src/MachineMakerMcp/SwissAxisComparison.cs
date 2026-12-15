@@ -29,12 +29,22 @@ internal sealed class SwissAxisComparison
 
     internal bool IncludesY2 => rows.ContainsKey("Y2");
 
+    // The skeleton is keyed by role. Explicit XML state parameters are keyed by axis instead.
+    internal bool HasUniqueAxisNames =>
+        rows.Values.Select(r => r.Axis).Distinct(StringComparer.Ordinal).Count() == rows.Count;
+
+    // Keep the original JSON value for checks at axis limits. Directions use a geometric tolerance.
+    internal static bool ExactScalar(JsonElement item, string field, double? value) =>
+        value is null || ExactScalar(item.GetProperty(field), value.Value);
+
+    internal static bool ExactScalar(JsonElement number, double value) =>
+        double.IsFinite(value) && JsonElement.DeepEquals(number, JsonSerializer.SerializeToElement(value));
+
     internal static SwissAxisComparison Parse(JsonElement input)
     {
         const string error = "SWISS_EXPECTED_AXES_INVALID";
         static bool Invalid(string value) => string.IsNullOrWhiteSpace(value) || value.Length > 128 ||
             value.Any(char.IsControl) || value != value.Trim();
-        static bool Finite(double? value) => value is null || double.IsFinite(value.Value);
 
         if (input.ValueKind != JsonValueKind.Array || input.GetArrayLength() is < 1 or > 256)
             throw new McpException(error);
@@ -46,10 +56,12 @@ internal sealed class SwissAxisComparison
                 var row = item.Deserialize<Row>(SwissTools.Input) ?? throw new JsonException();
                 // Only omission skips a check. Explicit null must not silently disable it.
                 if (item.EnumerateObject().Any(p => p.Value.ValueKind == JsonValueKind.Null) ||
-                    !Finite(row.Home) || !Finite(row.Design) || !Finite(row.Scale) ||
+                    !ExactScalar(item, "min", row.Min) || !ExactScalar(item, "max", row.Max) ||
+                    !ExactScalar(item, "home", row.Home) || !ExactScalar(item, "design", row.Design) ||
+                    !ExactScalar(item, "scale", row.Scale) ||
                     Invalid(row.Role) || Invalid(row.ParentRole) || Invalid(row.Axis) || Invalid(row.Connection) ||
-                    Invalid(row.Units) || Invalid(row.Control) || !double.IsFinite(row.Min) ||
-                    !double.IsFinite(row.Max) || row.Min > row.Max || row.DirectionInBaseAtHome.Length != 3 ||
+                    Invalid(row.Units) || Invalid(row.Control) || row.Min > row.Max ||
+                    row.DirectionInBaseAtHome.Length != 3 ||
                     !(Math.Abs(row.DirectionInBaseAtHome.Sum(v => v * v) - 1) <= 1e-8) ||
                     !spec.rows.TryAdd(row.Role, row))
                     throw new McpException(error);
@@ -62,8 +74,7 @@ internal sealed class SwissAxisComparison
     internal static SwissAxisComparison ParseXmlExpectations(JsonElement input)
     {
         var spec = Parse(input);
-        // The skeleton is keyed by role. Explicit XML state parameters are keyed by axis instead.
-        if (spec.rows.Values.Select(r => r.Axis).Distinct(StringComparer.Ordinal).Count() != spec.rows.Count)
+        if (!spec.HasUniqueAxisNames)
             throw new McpException("SWISS_EXPECTED_AXES_INVALID");
         return spec;
     }
@@ -100,7 +111,7 @@ internal sealed class SwissAxisComparison
         int comparedFields = 0;
         foreach (var row in rows.Values)
         {
-            if (!actual.TryGetValue(row.Axis, out var item) || item.Status != "ok")
+            if (!actual.TryGetValue(row.Axis, out var item) || item.Status is not ("ok" or "limits_only"))
             {
                 unresolved.Add(new(row.Axis, item?.Status ?? "unsupported"));
                 continue;
@@ -113,7 +124,12 @@ internal sealed class SwissAxisComparison
             }
             Check("min", row.Min, item.Min!.Value);
             Check("max", row.Max, item.Max!.Value);
-            double initial = item.InitialValue!.Value;
+            if (item.InitialValue is not double initial)
+            {
+                if (row.Home != null || row.LimitsEnabled)
+                    unresolved.Add(new(row.Axis, item.Status));
+                continue;
+            }
             if (row.Home is double home) Check("home", home, initial);
 
             // Apply the caller's limits separately to keep comparedFields counting field equalities.

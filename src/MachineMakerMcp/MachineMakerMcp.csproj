@@ -3,7 +3,7 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0</TargetFramework>
-    <Version>0.2.0</Version>
+    <Version>0.4.0</Version>
     <UseAppHost>false</UseAppHost>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -33,6 +33,7 @@
   <ItemGroup>
     <EmbeddedResource Include="examples/type-a-control/assemble.json" LogicalName="swiss-control.assemble.json" />
     <EmbeddedResource Include="examples/type-a-control/type-a-split-head.json" LogicalName="swiss-control.type-a-split-head.json" />
+    <EmbeddedResource Include="examples/type-a-control/type-a-split-travel.json" LogicalName="swiss-control.type-a-split-travel.json" />
     <EmbeddedResource Include="examples/type-a-control/type-a-head-checkpoints.json" LogicalName="swiss-control.type-a-head-checkpoints.json" />
     <EmbeddedResource Include="examples/type-a-control/head/assembly.mm.json" LogicalName="swiss-control.head.assembly.mm.json" />
     <EmbeddedResource Include="examples/type-a-control/head/part-0001.osd" LogicalName="swiss-control.head.part-0001.osd" />

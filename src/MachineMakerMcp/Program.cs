@@ -3,9 +3,21 @@ using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using MachineMakerMcp;
 
-if (args is ["--step-worker", var version, var digest])
+if (args is ["--ch-worker"])
 {
-    Environment.ExitCode = StepWorker.Run(version, digest);
+    try { await ChWorker.Run(); }
+    catch (Exception ex) when (ex is not OutOfMemoryException)
+    {
+        Console.Error.WriteLine(ex is InvalidDataException e &&
+            e.Message is ChWorker.InstallationError or ChWorker.InputError ? e.Message : ChWorker.GenerationError);
+        Environment.ExitCode = 1;
+    }
+    return;
+}
+
+if (args is ["--step-worker" or "--step-osd-worker", var version, var digest])
+{
+    Environment.ExitCode = StepWorker.Run(version, digest, args[0] == "--step-osd-worker");
     return;
 }
 
@@ -23,6 +35,7 @@ if (args is ["--swiss-worker" or "--swiss-facet-worker" or "--swiss-osd-worker" 
             InvalidDataException { Message: SwissWorker.HolderPrecisionError } or
                 ModelContextProtocol.McpException { Message: SwissWorker.HolderPrecisionError } => SwissWorker.HolderPrecisionError,
             InvalidDataException e when e.Message is EditorBuild.Error or "CAM_PATH_REQUIRED" => e.Message,
+            InvalidDataException e when SwissLinearLimits.IsWorkerError(e.Message) => e.Message,
             System.Text.Json.JsonException or ModelContextProtocol.McpException => "SWISS_DRAFT_PROFILE",
             InvalidDataException => "SWISS_READBACK_FAILED",
             _ => "SWISS_WORKER_FAILED"
@@ -72,9 +85,21 @@ builder.Services.AddMcpServer(options =>
         "export_osd_to_sc и import_sc_to_osd для сетки без плагинов. При возврате неизменённой геометрии " +
         "передавайте originalPath и originalSha256 для сохранения исходных привязок. " +
         "Для строго проверяемого возврата с поворотом или переносом дополнительно задайте deltaRowMajor. " +
-        "Для оси без геометрии используйте create_osd_package с явным allowEmptyAxis, без конвертации. " +
+        "Сохраняйте пустые оси в дереве. Для OSD только с метаданными укажите allowEmptyAxis=true " +
+        "в соответствующей записи items инструмента create_osd_package. " +
         "Для повторного открытия пакета используйте inspect_osd_package с сохранённым manifestSha256. " +
-        "Указывайте placementFrame только при известной системе координат.";
+        "Указывайте placementFrame только при известной системе координат.\n" +
+        "Для произвольной схемы задайте явное дерево в preview_machine_kinematics, затем передайте " +
+        "тот же definition в create_kinematic_draft. STEP даёт геометрию, связи осей задаются отдельно. " +
+        "Для своего доверенного STEP используйте inspect_step_source и convert_step_to_osd. " +
+        "Проверьте единицы и положение деталей до назначения image узлам дерева. " +
+        "Для контрольного Swiss Type A с ручной B вызовите prepare_swiss_control_example " +
+        "с splitHead=true и acceptanceSetup=true. Для сборки передайте assemblyArguments целиком " +
+        "в assemble_swiss_osd_package, затем headAuditArguments из сборки в audit_machine_files. " +
+        "Только после успешной сверки осей, моделей и трёх поз контрольного примера передайте " +
+        "controlChPairArguments из сборки в check_ch_pair. Это статическая проверка. " +
+        "Для своих двух OSD используйте splitHead=true и customHead. Сначала передайте previewArguments " +
+        "в preview_swiss_osd_package. Не переносите контрольные позы на другую геометрию.";
 }).WithMessageFilters(filters => filters.AddIncomingFilter(MillingCollisionPairs.HandleInvalidText))
   .WithStdioServerTransport().WithToolsFromAssembly();
 using var host = builder.Build();

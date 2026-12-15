@@ -13,6 +13,7 @@ public sealed class SwissSplitHeadTests
     private static readonly string[] NodeRoles = ["Base", "X2", "Y1", "Y2", "Z1", "Z2"];
     private static readonly string[] PackageFiles =
         ["assembly.mm.json", .. HeadFiles, .. SpindleAxes.Concat(NodeRoles).Select(id => id + ".osd")];
+    private static readonly string[] AcceptanceFields = ["generateCh", "toolChangeMm", "linearLimitsMm"];
     private static readonly Dictionary<string, string> ImagePins = new()
     {
         ["C1"] = "ccfdcab2839932d53b3c0e4e1212e6bdaa26aeb4c98a69c091c2fb729d188996",
@@ -47,6 +48,7 @@ public sealed class SwissSplitHeadTests
     [InlineData("0", 0d)]
     [InlineData("37.5", 37.5)]
     [InlineData("90", 90d)]
+    [InlineData("45250e-3", 45.25)]
     public async Task PreparesPinnedSplitHeadPackageAndArguments(string? initialDegJson, double expectedInitialDeg)
     {
         using var initialDeg = initialDegJson is null ? null : JsonDocument.Parse(initialDegJson);
@@ -71,6 +73,7 @@ public sealed class SwissSplitHeadTests
             foreach (var model in models)
                 Assert.Equal(ReadString(model, "sha256"), HashFile(Path.Combine(directory, ReadString(model, "path"))));
 
+            const string anglesField = "swissHeadAnglesDeg";
             foreach (string field in new[] { "previewArguments", "imageArguments", "assemblyArguments" })
             {
                 var args = result.GetProperty(field);
@@ -78,6 +81,7 @@ public sealed class SwissSplitHeadTests
                 Assert.Equal(ManifestPin, ReadString(args, "manifestSha256"));
                 Assert.False(args.TryGetProperty("groupByBranch", out _), field);
                 Assert.False(args.TryGetProperty("rebaseTranslations", out _), field);
+                Assert.False(args.TryGetProperty(anglesField, out _), field);
                 Assert.Equal(new[] { ("/Items/0", "fixed"), ("/Items/1", "rotating") },
                     args.GetProperty("bindings").EnumerateArray()
                         .Select(binding => (ReadString(binding, "nodeId"), ReadString(binding, "branch")))
@@ -99,7 +103,19 @@ public sealed class SwissSplitHeadTests
                     ReadVector(transform, "matrixRowMajor"));
             }
 
+            var imageArguments = result.GetProperty("imageArguments");
+            var headImageArguments = result.GetProperty("headImageArguments");
+            Assert.Equal(imageArguments.EnumerateObject().Select(property => property.Name)
+                    .Append(anglesField).Order(StringComparer.Ordinal),
+                headImageArguments.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+            foreach (var property in imageArguments.EnumerateObject())
+                Assert.True(JsonElement.DeepEquals(property.Value, headImageArguments.GetProperty(property.Name)), property.Name);
+            Assert.Equal(new[] { 0d, expectedInitialDeg, 90d }.Distinct(),
+                ReadVector(headImageArguments, anglesField));
+
             var assembly = result.GetProperty("assemblyArguments");
+            foreach (string field in AcceptanceFields)
+                Assert.False(assembly.TryGetProperty(field, out _), field);
             var axes = assembly.GetProperty("expectedAxes").EnumerateArray().ToArray();
             Assert.Equal(new[] { "B", "C1", "C2", "X1", "X2", "Y1", "Y2", "Z1", "Z2" },
                 axes.Select(axis => ReadString(axis, "axis")).Order(StringComparer.Ordinal));
@@ -141,6 +157,45 @@ public sealed class SwissSplitHeadTests
     }
 
     [Fact]
+    public async Task AcceptanceSetupAddsTravelAndToolChangeToAssemblyArgumentsOnly()
+    {
+        const double initialDeg = 37.5625;
+        var (result, directory) = await ReadNewOutput(() => OsdTools.PrepareSwissControlExample(
+            splitHead: true, initialDeg: JsonSerializer.SerializeToElement(initialDeg), acceptanceSetup: true));
+        try
+        {
+            var assembly = result.GetProperty("assemblyArguments");
+            Assert.True(assembly.GetProperty("generateCh").GetBoolean());
+            Assert.True(JsonElement.DeepEquals(JsonSerializer.SerializeToElement(new { x1 = 0, z1 = -100, z2 = 0 }),
+                assembly.GetProperty("toolChangeMm")));
+
+            // Values and order from contracts/swiss/type-a-split-travel.json.
+            (string Role, double Min, double Max)[] travel =
+            [
+                ("X1", -42.5, 75), ("Y1", -64, 32.5), ("Z1", -160, 5),
+                ("X2", -25, 50.125), ("Y2", -15, 30.25), ("Z2", -120.5, 20)
+            ];
+            Assert.Equal(travel, assembly.GetProperty("linearLimitsMm").EnumerateArray().Select(ReadTravel));
+
+            var axes = assembly.GetProperty("expectedAxes").EnumerateArray().ToDictionary(row => ReadString(row, "role"));
+            foreach (var limit in travel)
+                Assert.Equal(limit, ReadTravel(axes[limit.Role]));
+            Assert.Equal(initialDeg, axes["B"].GetProperty("home").GetDouble());
+
+            foreach (string field in new[] { "previewArguments", "imageArguments", "headImageArguments" })
+            {
+                var args = result.GetProperty(field);
+                foreach (string acceptanceField in AcceptanceFields)
+                    Assert.False(args.TryGetProperty(acceptanceField, out _), $"{field}.{acceptanceField}");
+            }
+        }
+        finally { RemoveOutput(directory, PackageFiles); }
+
+        static (string Role, double Min, double Max) ReadTravel(JsonElement row) =>
+            (ReadString(row, "role"), row.GetProperty("min").GetDouble(), row.GetProperty("max").GetDouble());
+    }
+
+    [Fact]
     public async Task SplitAssemblyMatchesTenControlSlotsWithoutPassingGeometryToTheSkeleton()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -158,11 +213,13 @@ public sealed class SwissSplitHeadTests
 
             var spindles = await OsdTools.ReadSpindleImages(args.GetProperty("spindleImages"), default);
             var nodes = await OsdTools.ReadSwissNodeImages(args.GetProperty("nodeImages"), default);
-            // Stop at the managed preparation step. ReadY2 is a separate worker flag, not part of Plan.
+            // Reading the requested Y2 chain does not imply a write to its limits.
             var job = new SwissControlPair.SkeletonJob(setup, spindles.Length != 0,
                 nodes.Select(image => image.Axis).ToArray(), spec.IncludesY2);
             Assert.True(job.ReadY2);
             var plan = SwissControlPair.Prepare(job, default);
+            Assert.True(plan.ReadY2);
+            Assert.Null(plan.LinearLimits);
             Assert.True(plan.IncludeSpindles);
             Assert.Equal(NodeRoles, plan.NodeRoles);
             Assert.Equal(new[] { ("fixed", "AxisX1"), ("rotating", "AxisB") },
@@ -255,6 +312,21 @@ public sealed class SwissSplitHeadTests
     }
 
     [Theory]
+    [InlineData("90.000000000000001", false)]
+    [InlineData("90.000000000000001", true)]
+    [InlineData("-1e-500", false)]
+    [InlineData("-1e-500", true)]
+    [InlineData("45.250000000000001", false)]
+    [InlineData("45.250000000000001", true)]
+    public async Task SplitHeadRejectsInitialDegRoundedByJsonConversion(string json, bool acceptanceSetup)
+    {
+        using var document = JsonDocument.Parse(json);
+        var error = await Assert.ThrowsAsync<McpException>(() => OsdTools.PrepareSwissControlExample(
+            splitHead: true, initialDeg: document.RootElement, acceptanceSetup: acceptanceSetup));
+        Assert.Equal("SWISS_ANGLE_PRECISION", error.Message);
+    }
+
+    [Theory]
     [InlineData(false, null)]
     [InlineData(true, "{}")]
     public async Task InitialDegRejectsConflictingModes(bool splitHead, string? measurementsJson)
@@ -263,6 +335,18 @@ public sealed class SwissSplitHeadTests
         using var measurements = measurementsJson is null ? null : JsonDocument.Parse(measurementsJson);
         var error = await Assert.ThrowsAsync<McpException>(() => OsdTools.PrepareSwissControlExample(
             measurements: measurements?.RootElement, splitHead: splitHead, initialDeg: initialDeg.RootElement));
+        Assert.Equal("SWISS_EXAMPLE_MODE_CONFLICT", error.Message);
+    }
+
+    [Theory]
+    [InlineData(false, null)]
+    [InlineData(true, "{}")]
+    [InlineData(true, "null")]
+    public async Task AcceptanceSetupRejectsConflictingModes(bool splitHead, string? measurementsJson)
+    {
+        using var measurements = measurementsJson is null ? null : JsonDocument.Parse(measurementsJson);
+        var error = await Assert.ThrowsAsync<McpException>(() => OsdTools.PrepareSwissControlExample(
+            measurements: measurements?.RootElement, splitHead: splitHead, acceptanceSetup: true));
         Assert.Equal("SWISS_EXAMPLE_MODE_CONFLICT", error.Message);
     }
 

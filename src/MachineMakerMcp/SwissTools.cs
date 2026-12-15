@@ -45,7 +45,8 @@ public static partial class SwissTools
     [McpServerTool(Name = "preview_swiss_manual_b", ReadOnly = true, Destructive = false, Idempotent = true),
      Description("Статический расчёт для контрольной схемы Swiss Type A (X2 - Y). №7 закреплён на X1, " +
         "№11 поворачивается вместе с ручной B. Возвращает матрицы 4 × 4 по строкам в X1, в том числе " +
-        "прогноз встречного гнезда. Не создаёт станок и не проверяет движение в CAM.")]
+        "прогноз встречного гнезда. Если при записи XML потеряется точность, xmlPrecisionErrors " +
+        "перечислит причины. Расчёт поз сохраняет исходные значения. Не создаёт станок и не проверяет движение в CAM.")]
     public static string PreviewSwissManualB(
         [Description("Обязательны initialDeg и designDeg от 0 до 90 градусов, centerInX1Mm — три координаты " +
             "центра B в X1, thicknessMm — положительная толщина осевого блока в мм. " +
@@ -64,9 +65,13 @@ public static partial class SwissTools
             fixedTransform = result.FixedTransform, rotatingTransform = result.RotatingTransform,
             camVerified = false, motionChecked = false, chChecked = false
         };
-        if (basePose is not { } input) return JsonSerializer.Serialize(preview);
+        var precisionErrors = new SwissOsdDraft.XmlParameters(setup).PrecisionErrors(result.Holders).ToArray();
+        if (basePose is null && precisionErrors.Length == 0) return JsonSerializer.Serialize(preview);
         var response = JsonSerializer.SerializeToNode(preview)!.AsObject();
-        response["basePose"] = JsonSerializer.SerializeToNode(HeadInBase(result, input), JsonSerializerOptions.Web);
+        if (precisionErrors.Length != 0)
+            response["xmlPrecisionErrors"] = JsonSerializer.SerializeToNode(precisionErrors);
+        if (basePose is { } input)
+            response["basePose"] = JsonSerializer.SerializeToNode(HeadInBase(result, input), JsonSerializerOptions.Web);
         return response.ToJsonString();
     }
 
@@ -342,8 +347,22 @@ public static partial class SwissTools
     private static Setup ReadSetup(JsonElement setup)
     {
         if (setup.ValueKind != JsonValueKind.Object) throw new McpException("SWISS_B_FORMAT");
-        try { return setup.Deserialize<Setup>(Input) ?? throw new JsonException(); }
+        Setup p;
+        try { p = setup.Deserialize<Setup>(Input) ?? throw new JsonException(); }
         catch (JsonException) { throw new McpException("SWISS_B_FORMAT"); }
+        // Leave out-of-range inputs to the usual range check. Validate both original
+        // numbers before subtraction, even if they round to the same angle.
+        if (p.InitialDeg is >= 0 and <= 90 && p.DesignDeg is >= 0 and <= 90 &&
+            (!SwissAxisComparison.ExactScalar(setup, "initialDeg", p.InitialDeg) ||
+             !SwissAxisComparison.ExactScalar(setup, "designDeg", p.DesignDeg)))
+            throw new McpException(SwissWorker.PrecisionError);
+        // Check the JSON before localization as well as preview. XML precision is a separate constraint.
+        if (p.CenterInX1Mm.Length == 3 && p.CenterInX1Mm.All(double.IsFinite) &&
+            p.ThicknessMm > 0 && double.IsFinite(p.ThicknessMm) &&
+            (!SwissAxisComparison.ExactScalar(setup, "thicknessMm", p.ThicknessMm) ||
+             !JsonElement.DeepEquals(setup.GetProperty("centerInX1Mm"), JsonSerializer.SerializeToElement(p.CenterInX1Mm))))
+            throw new McpException(SwissWorker.DimensionPrecisionError);
+        return p;
     }
 
     internal static ManualB CalculateManualB(JsonElement setup)
@@ -357,6 +376,11 @@ public static partial class SwissTools
                 : p.HolderPositionsMm.Deserialize<HolderPositions>(Input) ?? throw new JsonException();
         }
         catch (JsonException) { throw new McpException("SWISS_B_FORMAT"); }
+        if (p.HolderPositionsMm.ValueKind != JsonValueKind.Undefined &&
+            holders.Lathe7.Length == 3 && holders.Axial11.Length == 3 &&
+            holders.Lathe7.All(double.IsFinite) && holders.Axial11.All(double.IsFinite) &&
+            !JsonElement.DeepEquals(p.HolderPositionsMm, JsonSerializer.SerializeToElement(holders, Input)))
+            throw new McpException(SwissWorker.HolderPrecisionError);
         return CalculateManualB(p, holders);
     }
 

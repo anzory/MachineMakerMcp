@@ -35,7 +35,9 @@ public static partial class OsdTools
     [McpServerTool(Name = "create_swiss_osd_images", ReadOnly = false, Destructive = false, Idempotent = false),
      Description("Подготовить AxisX1.osd и AxisB.osd для Swiss Type A (X2 - Y) в новом временном каталоге. " +
         "По умолчанию два вхождения с OSD в mm.assembly/1, исходные позы в assembly-zero, мм. " +
-        "Сохраняет Snap и пустые модели. Локальная Matrix уже записана. Без XML, MachineCore и CAM.")]
+        "Сохраняет Snap и пустые модели. Локальная Matrix уже записана. Без XML, MachineCore и CAM. " +
+        "Если значения setup потеряют точность при записи XML, xmlPrecisionErrors перечислит причины. " +
+        "Для расчёта OSD используются исходные значения.")]
     public static Task<string> CreateSwissOsdImages(
         [Description("Локальный путь к *.mm.json. Для всех моделей нужен SHA-256.")] string path,
         [Description("SHA-256 исходных байтов манифеста.")] string manifestSha256,
@@ -48,19 +50,33 @@ public static partial class OsdTools
         [Description(RebaseOrientationsDescription)] bool rebaseOrientations = false,
         [Description(HolderSnapDescription + " В imageSnaps указаны индексы в выходных OSD. " +
             "Проверьте отклонения xmlCandidate перед использованием holderSelection.assemblyArguments " +
-            "для отдельной сборки. В holderSelection.auditInputs указаны хеши и индексы для аудита.")]
+            "для отдельной сборки. При наличии xmlPrecisionErrors поле assemblyArguments равно null. " +
+            "В holderSelection.auditInputs указаны хеши и индексы для аудита.")]
         JsonElement? holderSnaps = null,
         [Description("Добавить swissHead с границами поверхностей и зазором проекций в X1 при начальном угле B. " +
             "В surfaceSeparation значение inconclusive не подтверждает контакт. Без поверхности результат null.")]
-        bool checkSeparation = false) => Run(cancellationToken, () =>
+        bool checkSeparation = false,
+        [Description("От 1 до 4 разных углов B от 0 до 90° включительно, отдельно от checkSeparation=true. " +
+            "Вернёт swissHeads с границами и зазорами проекций в X1 в порядке запроса для одной пары OSD. " +
+            "При явных setup.holderPositionsMm поле holders содержит матрицы гнёзд №7 и №11 в X1 " +
+            "по строкам или null при невозможности расчёта. " +
+            "Для двух поверхностей без xmlPrecisionErrors сохраните headReference для expectedSwissHead в audit_machine_files. " +
+            "Только статические положения. Движение между ними не проверяется.")]
+        double[]? swissHeadAnglesDeg = null) => Run(cancellationToken, () =>
             PublishSwissPair(path, manifestSha256, setup, assemblyToX1, bindings, false, null, null, null,
-                cancellationToken, groupByBranch, rebaseTranslations, rebaseOrientations, holderSnaps, checkSeparation));
+                cancellationToken, groupByBranch, rebaseTranslations, rebaseOrientations, holderSnaps, checkSeparation,
+                swissHeadAnglesDeg));
 
     [McpServerTool(Name = "assemble_swiss_osd_package", ReadOnly = false, Destructive = false, Idempotent = false),
      Description("Собрать временный Swiss Type A (X2 - Y) из двух частей головки, с возможностью добавить " +
-        "модели шпинделей, основания и линейных осей. " +
+        "модели шпинделей, основания и линейных осей. Для XML задайте MM19_HOME и MM_CAM_EXE от одной установки. " +
         "MachineCore создаёт и читает каркас с контрольными моделями. Ваши модели размещаются отдельно в C#. " +
         "Поле auditArguments содержит стартовые параметры audit_machine_files при наличии тел. " +
+        "Если у X1 и B есть поверхности, передайте headAuditArguments в audit_machine_files для проверки " +
+        "при 0°, начальном угле B и 90° без повторов. Таблица expectedAxes передаётся при уникальных axis. " +
+        "Только для контрольной сборки с CH при B = 45,25° поле controlChPairArguments даёт запрос " +
+        "check_ch_pair для двух статических поз X1 и Y2. Сначала проверьте axisComparison.matches и аудит. " +
+        "При наличии controlChPairUnavailable или отсутствии аргументов остановитесь до проверки пары. " +
         "При подтверждённом Home и совпадении полных строк Y1 и X1 поле basePose можно передать в предпросмотр. " +
         "Финальный комплект XML и OSD не проверен в MachineCore, редакторе и CAM.")]
     public static Task<string> AssembleSwissOsdPackage(
@@ -80,13 +96,25 @@ public static partial class OsdTools
             "frame=axis-local, units=mm. Для пустой оси задайте allowEmptyAxis=true.")] JsonElement? spindleImages = null,
         [Description("Дополнительные модели для Base, X2, Y1, Y2, Z1, Z2. От 1 до 6 объектов " +
             "{role,path,sourceSha256,frame,units,allowEmptyAxis?} с разными ролями. " +
-            "Matrix в локальной системе узла, frame=node-local, units=mm.")] JsonElement? nodeImages = null,
+            "Matrix в локальной системе узла, frame=node-local, units=mm. Для OSD только с метаданными задайте allowEmptyAxis=true. " +
+            "Модель с role=Y2 включает отдельную ветвь в skeleton.kinematicChains.")] JsonElement? nodeImages = null,
         CancellationToken cancellationToken = default,
         [Description(GroupDescription)] bool groupByBranch = false,
         [Description(RebaseDescription)] bool rebaseTranslations = false,
-        [Description(RebaseOrientationsDescription)] bool rebaseOrientations = false) => Run(cancellationToken, () =>
+        [Description(RebaseOrientationsDescription)] bool rebaseOrientations = false,
+        [Description("Задать пределы в мм для 1–6 разных ролей X1, Y1, Z1, X2, Y2, Z2. " +
+            "Массив {role,min,max}. Диапазон включает 0, Home и Design остаются нулевыми. " +
+            "Обе границы должны точно сохраняться в Single и XML. Для сравнения отдельно задайте expectedAxes.")]
+        JsonElement? linearLimitsMm = null,
+        [Description("Создать в Images оболочки CH для всех моделей с поверхностями через локальный " +
+            "CHMaker pmLow. Пустые оси сохраняются без CH. Проверяются файлы и матрицы, без симуляции.")]
+        bool generateCh = false,
+        [Description("Позиция смены инструмента в мм {x1,z1,z2} в пределах ходов. " +
+            "Без параметра остаются значения шаблона. Траектория смены не проверяется.")]
+        JsonElement? toolChangeMm = null) => Run(cancellationToken, () =>
             PublishSwissPair(path, manifestSha256, setup, assemblyToX1, bindings, true, expectedAxes, spindleImages,
-                nodeImages, cancellationToken, groupByBranch, rebaseTranslations, rebaseOrientations));
+                nodeImages, cancellationToken, groupByBranch, rebaseTranslations, rebaseOrientations,
+                linearLimitsMm: linearLimitsMm, generateCh: generateCh, toolChangeMm: toolChangeMm));
 
     internal static void AddSwissHomePose(JsonObject response, SwissNative.ReadBack data, SwissAxisComparison? spec)
     {
@@ -99,14 +127,17 @@ public static partial class OsdTools
         JsonElement assemblyToX1, JsonElement bindings, bool assemble, JsonElement? expectedAxes,
         JsonElement? spindleImages, JsonElement? nodeImages, CancellationToken cancellationToken, bool groupByBranch,
         bool rebaseTranslations, bool rebaseOrientations, JsonElement? holderSnaps = null,
-        bool checkSeparation = false)
+        bool checkSeparation = false, double[]? swissHeadAnglesDeg = null, JsonElement? linearLimitsMm = null,
+        bool generateCh = false, JsonElement? toolChangeMm = null)
     {
         const string pairError = "SWISS_OSD_PAIR_REQUIRED";
+        ValidateSwissHeadAngles(swissHeadAnglesDeg, checkSeparation);
         if ((rebaseTranslations || rebaseOrientations) && !groupByBranch)
             throw new McpException("SWISS_OSD_GROUP_REQUIRED");
         if (rebaseOrientations && !rebaseTranslations)
             throw new McpException("SWISS_OSD_TRANSLATIONS_REQUIRED");
         var spec = expectedAxes is { } rows ? SwissAxisComparison.Parse(rows) : null;
+        var limits = linearLimitsMm.HasValue ? SwissLinearLimits.Parse(linearLimitsMm) : null;
         var selection = ReadHolderSnaps(holderSnaps, setup);
         var (_, document, models) = await ReadPackage(path, manifestSha256, "assembly-zero",
             cancellationToken, keepSnapshots: true, selectedSnaps: selection?.Picks);
@@ -121,8 +152,13 @@ public static partial class OsdTools
         if (groups.Length != 2) throw new McpException(pairError);
         var holders = selection is null ? null : ResolveHolderSnaps(setup, selection, plan.Placements.Select(p =>
             new HolderOccurrence(p.NodeId, p.Branch, p.ParentId, models[p.Model], p.OsdToX1!)));
-        var surfaces = checkSeparation ? new SwissSurfaceProjections(new(plan.Setup.FixedTransform,
-            plan.Setup.AxisB, setup.GetProperty("initialDeg").GetDouble(), plan.EffectiveDeg)) : null;
+        // The plan also has fallback coordinates. Only report positions supplied by the caller.
+        var explicitHolders = swissHeadAnglesDeg != null && setup.TryGetProperty("holderPositionsMm", out _)
+            ? plan.Setup.Holders : null;
+        var heads = checkSeparation || swissHeadAnglesDeg != null
+            ? SwissTools.ImageHeadFrames(setup, plan.Setup, swissHeadAnglesDeg, explicitHolders)
+                .Select(frame => new SwissSurfaceProjections(frame)).ToArray()
+            : null;
         var copies = new byte[groups.Length][];
         var images = groups.Select((group, index) =>
         {
@@ -147,8 +183,8 @@ public static partial class OsdTools
                 count = summary.snapCount;
             }
             // Project vertices during the final OSD read, after grouping and applying the file Matrix once.
-            copies[index] = OsdRigid.SetPose(raw, p.LocalMatrixRowMajor, cancellationToken,
-                p.ParentId == "AxisX1" ? surfaces?.Fixed : surfaces?.Rotating);
+            var projections = heads?.SelectMany(h => p.ParentId == "AxisX1" ? h.Fixed : h.Rotating).ToArray();
+            copies[index] = OsdRigid.SetPose(raw, p.LocalMatrixRowMajor, cancellationToken, projections);
             return new SwissBranchImage(p.Branch, p.ParentId, (assemble ? "Images/" : "") + p.ParentId + ".osd",
                 Hash(copies[index]), p.LocalMatrixRowMajor, count, source.Status,
                 new { snaps.Points, snaps.Lines, snaps.Arcs, snaps.RawSha256 },
@@ -164,8 +200,14 @@ public static partial class OsdTools
         SpindleImage[] nodes = nodeImages is { } extra ? await ReadSwissNodeImages(extra, cancellationToken) : [];
         string[] roles = nodes.Select(n => n.Axis).ToArray();
         bool includeSpindles = spindles.Length != 0;
+        string[]? chStems = generateCh
+            ? images.Where(i => i.Status == "ok").Select(i => i.ParentId)
+                .Concat(spindles.Concat(nodes).Where(i => i.Status == "ok").Select(i => SwissImageNodes.Stem(i.Axis)))
+                .Order(StringComparer.Ordinal).ToArray()
+            : null;
         var frame = assemble
-            ? await SwissWorker.CreateSkeleton(setup, includeSpindles, roles, spec?.IncludesY2 == true, cancellationToken)
+            ? await SwissWorker.CreateSkeleton(setup, includeSpindles, roles, spec?.IncludesY2 == true,
+                cancellationToken, linearLimitsMm, chStems, toolChangeMm)
             : null;
         var comparison = spec?.Compare(frame!.ReadBack.KinematicChains!);
         cancellationToken.ThrowIfCancellationRequested();
@@ -195,9 +237,11 @@ public static partial class OsdTools
                     subfolder!.Write(stem + ".osd", local.Bytes, local.Sha256);
                     placed.Add(stem, local.Bytes);
                 }
+                var hulls = chStems == null ? null :
+                    await SwissHulls.Generate(subfolder!, chStems, placed, cancellationToken);
                 var inventory = await SwissOutput.Verify(output.Path, frame.Id, frame.Guid, frame.ReadBack.EditorVersion,
                     frame.Initial, frame.Design, frame.Center, frame.Thickness, placed, cancellationToken, frame.Holders,
-                    includeSpindles, roles);
+                    includeSpindles, roles, chStems, hulls);
                 // Unlike the native writer, this path must not round even the last bit of Matrix.
                 if (inventory.Files.Single(f => f.Path == xml).Sha256 != frame.XmlSha256 ||
                     images.Any(image => inventory.Files.Single(f => f.Path == image.Model).Sha256 != image.Sha256) ||
@@ -206,8 +250,12 @@ public static partial class OsdTools
                     throw new McpException("SWISS_ASSEMBLY_MISMATCH");
                 cancellationToken.ThrowIfCancellationRequested();
                 string xmlPath = Path.Combine(output.Path, xml);
+                var auditChains = frame.ReadBack.KinematicChains!;
+                // Preserve image pins without a schema location when only the Y2 model was requested.
+                if (spec?.IncludesY2 != true && limits?.IncludesY2 != true)
+                    auditChains = auditChains with { Y2 = null };
                 var auditArguments = SwissAuditArguments.Create(xmlPath, frame.XmlSha256,
-                    frame.ReadBack.KinematicChains!, images.Select(i => (i.ParentId, i.Sha256, i.Status))
+                    auditChains, images.Select(i => (i.ParentId, i.Sha256, i.Status))
                         .Concat(spindles.Concat(nodes).Select(i => (i.ParentId, i.Sha256, i.Status))));
                 var result = new
                 {
@@ -215,6 +263,8 @@ public static partial class OsdTools
                     template = "Type A (X2 - Y)", units = "mm",
                     manifestSha256, directory = output.Path, temporary = true, frame.Id, frame.Guid,
                     xmlPath, frame.ReadBack.EditorVersion, auditArguments,
+                    headAuditArguments = auditArguments?.ForHead(frame.Initial,
+                        spec?.HasUniqueAxisNames == true ? expectedAxes : null),
                     images, inventory, document.Diagnostics,
                     skeleton = new
                     {
@@ -225,12 +275,26 @@ public static partial class OsdTools
                     machineCoreVerified = false, editorVerified = false, camVerified = false,
                     motionChecked = false, chChecked = false
                 };
-                if (comparison == null && !includeSpindles && nodes.Length == 0 &&
+                var warnings = toolChangeMm == null && limits != null
+                    ? SwissToolChange.Template.OutsideLimits(frame.ReadBack.KinematicChains!) : [];
+                if (hulls == null && toolChangeMm == null && warnings.Length == 0 &&
+                    comparison == null && !includeSpindles && nodes.Length == 0 &&
                     frame.ReadBack.HomeCoreSha256 == null) return result;
                 var response = JsonSerializer.SerializeToNode(result, JsonSerializerOptions.Web)!.AsObject();
                 AddSwissHomePose(response, frame.ReadBack, spec);
+                if (toolChangeMm.HasValue) response["toolChangeMm"] = JsonNode.Parse(toolChangeMm.Value.GetRawText());
+                if (warnings.Length != 0)
+                    response["templateToolChangeOutsideLimits"] = JsonSerializer.SerializeToNode(warnings);
+                if (hulls != null)
+                    response["generatedCh"] = JsonSerializer.SerializeToNode(hulls, JsonSerializerOptions.Web);
                 if (comparison != null)
                     response["axisComparison"] = JsonSerializer.SerializeToNode(comparison, JsonSerializerOptions.Web);
+                if (hulls is { Length: 10 } && !groupByBranch && frame.Initial == 45.25)
+                    SwissAcceptancePair.AddToResponse(response, xmlPath, inventory, JsonSerializer.SerializeToElement(new
+                    {
+                        path, manifestSha256, setup, assemblyToX1, bindings, expectedAxes, spindleImages,
+                        nodeImages, linearLimitsMm, generateCh, toolChangeMm
+                    }));
                 if (includeSpindles)
                     response["spindleImages"] = JsonSerializer.SerializeToNode(spindles.Select(s => new
                     {
@@ -255,21 +319,46 @@ public static partial class OsdTools
                 manifestSha256, directory = output.Path, temporary = true, images, document.Diagnostics,
                 machineCoreVerified = false, camVerified = false, motionChecked = false, chChecked = false
             };
-            if (holders is null && surfaces is null) return imageResult;
+            var precisionErrors = new SwissOsdDraft.XmlParameters(setup).PrecisionErrors(plan.Setup.Holders).ToArray();
+            if (holders is null && heads is null && precisionErrors.Length == 0) return imageResult;
             var details = JsonSerializer.SerializeToNode(imageResult, JsonSerializerOptions.Web)!.AsObject();
-            if (surfaces != null)
+            if (precisionErrors.Length != 0)
+                details["xmlPrecisionErrors"] = JsonSerializer.SerializeToNode(precisionErrors);
+            if (heads != null)
+            {
+                if (swissHeadAnglesDeg is null)
+                    details["swissHead"] = Describe(heads[0]);
+                else
+                {
+                    details["swissHeads"] = new JsonArray(heads.Select(Describe).ToArray());
+                    if (precisionErrors.Length == 0 && images.All(i => i.Status == "ok"))
+                        details["headReference"] = JsonSerializer.SerializeToNode(new SwissHeadReference(setup,
+                            images.Single(i => i.ParentId == "AxisX1").Sha256,
+                            images.Single(i => i.ParentId == "AxisB").Sha256), SwissTools.Input);
+                }
+            }
+
+            JsonNode Describe(SwissSurfaceProjections surfaces)
             {
                 var pose = surfaces.Frame;
                 var fixedToX1 = SwissTools.PlaceHeadImage(pose.First,
                     images.Single(i => i.ParentId == "AxisX1").LocalMatrixRowMajor);
                 var rotatingToX1 = SwissTools.PlaceHeadImage(pose.Second,
                     images.Single(i => i.ParentId == "AxisB").LocalMatrixRowMajor);
-                details["swissHead"] = JsonSerializer.SerializeToNode(new
+                var result = JsonSerializer.SerializeToNode(new
                 {
                     frame = "X1", units = "mm", angleDeg = pose.Angle, effectiveDeg = pose.Effective,
                     fixedBoundsMm = surfaces.Fixed[0].Limits, rotatingBoundsMm = surfaces.Rotating[0].Limits,
                     surfaceSeparation = surfaces.Measure(fixedToX1, rotatingToX1)
-                }, JsonSerializerOptions.Web);
+                }, JsonSerializerOptions.Web)!.AsObject();
+                if (images.All(i => i.Status == "ok"))
+                {
+                    result["fixedToX1"] = JsonSerializer.SerializeToNode(fixedToX1);
+                    result["rotatingToX1"] = JsonSerializer.SerializeToNode(rotatingToX1);
+                }
+                if (explicitHolders != null)
+                    result["holders"] = JsonSerializer.SerializeToNode(pose.Holders, JsonSerializerOptions.Web);
+                return result;
             }
             if (holders is null) return details;
             // Assembly reuses the pinned source package. Only the audit refers to the two generated images.
@@ -279,7 +368,7 @@ public static partial class OsdTools
             details["holderSelection"] = JsonSerializer.SerializeToNode(new
             {
                 holderSnaps = selection, holders.Points, holders.Localization, holders.ImageSnaps, setup = candidate,
-                assemblyArguments = candidate is null ? null : new
+                assemblyArguments = candidate is null || precisionErrors.Length != 0 ? null : new
                 {
                     path, manifestSha256, setup = candidate, assemblyToX1, bindings,
                     groupByBranch, rebaseTranslations, rebaseOrientations
