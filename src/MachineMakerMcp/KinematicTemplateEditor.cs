@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
 using ModelContextProtocol;
@@ -18,10 +19,13 @@ internal static partial class KinematicTemplateEditor
         "String", "Boolean", "Integer", "Double", "Float", "Real",
         "SubMachine", "SubMachine5x", "TrevisanSubMachine",
         "TAxisCPosition", "TAxisXPosition", "TAxisYPosition", "TAxisZPosition",
+        "TToolAxisX", "TToolAxisY", "TToolAxisZ",
         "TMachineAxis", "TMachineNode", "TMachineStateParameter", "TWorkpieceHolderNode",
         "TToolHolderNode", "TLatheCutterHolder", "TMillToolHolder", "TCutter6DToolHolder",
         "TMachineEquipmentBaseNode", "TCaseNode", "TComplexTransformation3d",
-        "TRotateX", "TRotateY", "TRotateZ", "TTranslateX", "TTranslateY", "TTranslateZ"
+        "TRotateX", "TRotateY", "TRotateZ", "TTranslateX", "TTranslateY", "TTranslateZ",
+        "ComplexType", "DynamicArray", "Enumerated", "None", "none", "TJ23ValuePair", "TMachineFlipType",
+        "boolean", "double", "integer", "string"
     };
 
     private static readonly HashSet<string> Attributes = new(StringComparer.Ordinal)
@@ -43,6 +47,9 @@ internal static partial class KinematicTemplateEditor
     [GeneratedRegex(@"\AImages\\[A-Za-z_][A-Za-z0-9_]{0,63}\.osd\z", RegexOptions.CultureInvariant)]
     private static partial Regex Model();
 
+    [GeneratedRegex(@"\A[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\z", RegexOptions.CultureInvariant)]
+    private static partial Regex PropertyReference();
+
     internal static XElement Validate(XDocument doc, string id)
     {
         if (doc.Nodes().SingleOrDefault(n => n is XElement) is not XElement root || root.Name != "SCCollection" ||
@@ -55,10 +62,11 @@ internal static partial class KinematicTemplateEditor
             machine.Elements("Schema").Count() != 1 || machine.Elements("MachineStateParameters").Count() != 1)
             throw new McpException(Error);
 
+        KinematicApplications.ValidateLinks(machine.Element("Schema")!);
         // These are packaged logical names. The isolated reader has no OSD or CH files.
         foreach (var e in root.Descendants())
         {
-            if (e.Ancestors().Take(65).Count() >= 65 || e.Name.Namespace != XNamespace.None ||
+            if (e.Ancestors().Take(161).Count() > 160 || e.Name.Namespace != XNamespace.None ||
                 !Identifier().IsMatch(e.Name.LocalName) || !Identifier().IsMatch(Id(e)) ||
                 e.Attribute("Type") is { } primary && e.Attribute("type") is { } alternate && primary.Value != alternate.Value ||
                 e != machine && (Type(e) is { } fieldType ? !FieldTypes.Contains(fieldType) : e.Name == "SCType") ||
@@ -96,7 +104,24 @@ internal static partial class KinematicTemplateEditor
 
             foreach (var a in e.Attributes())
             {
+                if (a.Name == "IsClonedByNode" && Identifier().IsMatch(a.Value) &&
+                    e.Ancestors().Contains(machine.Element("Schema")!))
+                {
+                    KinematicClones.Donor(e);
+                    continue;
+                }
+                if (KinematicLatheConnectors.IsConnectorAttribute(e, a)) continue;
+                if (KinematicFloor.IsActivation(e, a)) continue;
+                if (a.Name == "DefaultValue" && key is "LineColor" or "TextColor" &&
+                    Type(e) == "String" && e.Parent?.Parent is { } drawing && Id(drawing) == "DrawingDimensions" &&
+                    Regex.IsMatch(a.Value, @"\A#[0-9A-Fa-f]{6}\z")) continue;
+                if (a.Name == "VisToolHolderID" && e.Ancestors().Contains(machine.Element("Schema")!)) continue;
+                if ((a.Name == "ClickThrough" && e.Name == "VisualProperties" ||
+                     a.Name == "IsMachineEnclosure" && Type(e) == "TMachineNode") &&
+                    bool.TryParse(a.Value, out _)) continue;
                 if (e.Name == "ImageFile" && (a.Name == "DefaultValue" || a.Name == "CHFileName")) continue;
+                if (a.Name.Namespace == XNamespace.None && StandardAttribute(a.Name.LocalName, a.Value)) continue;
+                if (a.Name == "Caption" && a.Value == "[LinearUnits$]") continue;
                 if (a.Name.Namespace != XNamespace.None || !Attributes.Contains(a.Name.LocalName) || !Literal().IsMatch(a.Value))
                     throw new McpException(Error);
             }
@@ -112,4 +137,17 @@ internal static partial class KinematicTemplateEditor
             throw new McpException(Error);
         return machine;
     }
+
+    private static bool StandardAttribute(string key, string value) => key switch
+    {
+        "Compact" or "Expanded" or "IsRadioEdit" or "IsStructural" => bool.TryParse(value, out _),
+        "AxisIdx" or "Priotity" => int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out _),
+        "InchDefaultValue" => double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double result) &&
+            double.IsFinite(result),
+        "DimensionKind" => value is "Angular" or "Linear",
+        "EnumPresenter" => value == "RobotBaseAxisSelector",
+        "Parent" or "RadioEditValue" => value.Length <= 128 && PropertyReference().IsMatch(value),
+        "Visible" => bool.TryParse(value, out _) || value.StartsWith('[') && KinematicStandard.SafeStockValue(key, value),
+        _ => false
+    };
 }

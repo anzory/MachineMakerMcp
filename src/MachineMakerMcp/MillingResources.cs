@@ -4,7 +4,7 @@ using System.Text;
 
 namespace MachineMakerMcp;
 
-// Only the two TextAssets required by ChangeKinematicsByTemplateType.
+// Installation resources are read by name and verified against per-layout hashes.
 // The installed Unity 2022 files use format 22 without an embedded type tree.
 internal sealed record MillingResources(string Geometry, string Extensions)
 {
@@ -13,7 +13,7 @@ internal sealed record MillingResources(string Geometry, string Extensions)
     internal const double AxisZOffsetMm = 400;
     private const int MaxBytes = 32 * 1024 * 1024;
     private const string GeometryHash = "946c9a2ee57312ee226b64e0552321fdcd25d3590bcee10485456d71c7d92f7e";
-    private const string ExtensionsHash = "19cb711238dc8ebc66b3a07ba461ed0577beb959246e48889c15c32540ab2690";
+    internal const string ExtensionsHash = "19cb711238dc8ebc66b3a07ba461ed0577beb959246e48889c15c32540ab2690";
 
     internal sealed record Asset(string Name, string ExpectedSha256, string Status, string? Sha256 = null)
     {
@@ -50,6 +50,20 @@ internal sealed record MillingResources(string Geometry, string Extensions)
 
     public static MillingResources Load(string installation) => Parse(ReadFile(installation));
 
+    internal static string LoadKinematicExtensions(string installation)
+    {
+        Scan(ReadFile(installation), out _, out var extensions);
+        return extensions ?? throw Invalid();
+    }
+
+    internal static Dictionary<string, string> LoadPinnedTexts(string installation, IReadOnlyDictionary<string, string> expected)
+    {
+        var result = new Dictionary<string, string>(StringComparer.Ordinal);
+        Scan(ReadFile(installation), out _, out _, expected, result);
+        if (result.Count != expected.Count) throw Invalid();
+        return result;
+    }
+
     private static byte[] ReadFile(string installation)
     {
         using var file = File.OpenRead(Path.Combine(installation, "MachineMaker_Data", "resources.assets"));
@@ -67,8 +81,13 @@ internal sealed record MillingResources(string Geometry, string Extensions)
         return resources ?? throw Invalid();
     }
 
-    internal static Report Scan(ReadOnlySpan<byte> file, out MillingResources? resources)
+    internal static Report Scan(ReadOnlySpan<byte> file, out MillingResources? resources) =>
+        Scan(file, out resources, out _);
+
+    private static Report Scan(ReadOnlySpan<byte> file, out MillingResources? resources, out string? kinematicExtensions,
+        IReadOnlyDictionary<string, string>? expected = null, Dictionary<string, string>? result = null)
     {
+        kinematicExtensions = null;
         if (file.Length is < 64 or > MaxBytes || BinaryPrimitives.ReadInt32BigEndian(file[8..]) != 22 ||
             file[16] != 0 || BinaryPrimitives.ReadInt64BigEndian(file[24..]) != file.Length)
             throw Invalid();
@@ -112,10 +131,16 @@ internal sealed record MillingResources(string Geometry, string Extensions)
             int nameLength = Int(item, ref cursor);
             var name = Take(item, ref cursor, nameLength);
             bool isGeometry = name.SequenceEqual("MillMachine_3d_Z_Tool_YX_Workpiece"u8);
-            if (!isGeometry && !name.SequenceEqual("MillingMachineExtensions"u8)) continue;
+            bool isExtension = name.SequenceEqual("MillingMachineExtensions"u8);
+            string? key = expected != null && name.Length <= 256 ? Encoding.UTF8.GetString(name) : null;
+            if (!isGeometry && !isExtension && (key == null || !expected!.ContainsKey(key))) continue;
             cursor = (cursor + 3) & ~3;
             int textLength = Int(item, ref cursor);
             var text = Take(item, ref cursor, textLength);
+            if (key != null && expected!.TryGetValue(key, out string? hash) &&
+                (Convert.ToHexStringLower(SHA256.HashData(text)) != hash ||
+                 !result!.TryAdd(key, new UTF8Encoding(false, true).GetString(text)))) throw Invalid();
+            if (!isGeometry && !isExtension) continue;
             if (isGeometry)
             {
                 geometry = geometry.Found(text);
@@ -128,8 +153,9 @@ internal sealed record MillingResources(string Geometry, string Extensions)
             }
         }
         var report = new Report("parsed", objects, textAssets, geometry, extensions);
+        kinematicExtensions = extensions.Status == "verified" ? Encoding.UTF8.GetString(extensionBytes) : null;
         resources = report.ResourcesVerified
-            ? new(Encoding.UTF8.GetString(geometryBytes), Encoding.UTF8.GetString(extensionBytes))
+            ? new(Encoding.UTF8.GetString(geometryBytes), kinematicExtensions!)
             : null;
         return report;
     }
